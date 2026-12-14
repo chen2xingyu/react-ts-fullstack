@@ -5,6 +5,7 @@ import {
   ColorType,
   type IChartApi,
   type ISeriesApi,
+  type LogicalRange,
   type UTCTimestamp,
 } from 'lightweight-charts'
 import type { Kline } from '@/types/trading'
@@ -70,6 +71,39 @@ export default function KLineChart({
   const seriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null)
   // series 是否已有数据：区分首根 bootstrap 与后续 update
   const hasDataRef = useRef(false)
+  // 当前时间轴上的蜡烛根数 + 最后一根的时间，用于「自适应视口」
+  const countRef = useRef(0)
+  const lastTimeRef = useRef<number | null>(null)
+
+  /**
+   * 根据数据量自适应蜡烛间距与视口
+   *
+   * 为什么需要它：lightweight-charts 默认把最新一根锚在右边缘，数据少时
+   * 整段蜡烛会挤在右侧、左边留一大片空白（放大/缩小后更明显）。
+   * 策略：
+   *  - 数据 < 一屏：间距按容器宽自适应，并强制「第一根贴左」，
+   *    用户缩放也不会越过第一根（timeScale.fixLeftEdge）。
+   *  - 数据 >= 一屏：回到默认的「最新一根贴右」，符合 K 线从右往左读的惯例。
+   */
+  const syncViewport = (count: number) => {
+    const chart = chartRef.current
+    const el = containerRef.current
+    if (!chart || !el || count <= 0) return
+    const width = el.clientWidth
+    // 间距夹在 [4, 24]：太小看不清，太大会出现「大胖蜡烛」
+    const spacing = Math.min(24, Math.max(4, width / (count + 3)))
+    chart.timeScale().applyOptions({ barSpacing: spacing })
+    if (count * spacing < width) {
+      // 撑不满一屏：从第 1 根开始排，右侧留白
+      chart.timeScale().setVisibleLogicalRange({
+        from: -0.5,
+        to: -1.5 + width / spacing,
+      })
+    } else {
+      // 超过一屏：跟随最新一根
+      chart.timeScale().scrollToRealTime()
+    }
+  }
 
   /**
    * 🎯 面试考点：Canvas 图表 vs SVG/div、空依赖挂载、ResizeObserver、副作用清理
@@ -102,12 +136,18 @@ export default function KLineChart({
       timeScale: {
         timeVisible: true,
         secondsVisible: false,
+        // 缩小时不允许越过第一根，避免左侧出现大片空白
+        fixLeftEdge: true,
+        minBarSpacing: 3,
+        rightOffset: 2,
       },
       rightPriceScale: {
         borderColor: '#e5e7eb',
+        // 上下留白，避免价格区间很窄时刻度挤满（数据量少时的常见现象）
+        scaleMargins: { top: 0.1, bottom: 0.1 },
       },
       width: containerRef.current.clientWidth,
-      height: 420,
+      height: containerRef.current.clientHeight || 420,
       crosshair: { mode: 1 },
     })
 
@@ -123,21 +163,61 @@ export default function KLineChart({
     chartRef.current = chart
     seriesRef.current = series
     hasDataRef.current = false
+    countRef.current = 0
+    lastTimeRef.current = null
 
-    // 自适应宽度
+    /**
+     * 缩放锚点修正（关键）
+     *
+     * lightweight-charts 的滚轮缩放默认「以光标所在位置为锚点」，
+     * 数据少时会看到蜡烛跟着鼠标跑、左边空白变大——这正是「不靠左」的原因。
+     * 这里订阅可见区间变化：只要数据还撑不满一屏，就把 left 钉回第一根（-0.5），
+     * 让缩放只改变间距、不改变起点；snapping 标志防止往复触发形成死循环。
+     */
+    let snapping = false
+    const onRangeChange = (range: LogicalRange | null) => {
+      if (snapping || !range) return
+      const el = containerRef.current
+      const count = countRef.current
+      if (!el || count === 0) return
+      const width = el.clientWidth
+      const visible = range.to - range.from // 当前可见的逻辑根数
+      if (visible <= 0) return
+      const spacing = width / visible
+      // 数据撑不满一屏，且起点已经偏离第一根 → 拉回左侧
+      if (count * spacing < width && Math.abs(range.from + 0.5) > 0.01) {
+        snapping = true
+        chart.timeScale().setVisibleLogicalRange({
+          from: -0.5,
+          to: -0.5 + visible,
+        })
+        snapping = false
+      }
+    }
+    chart.timeScale().subscribeVisibleLogicalRangeChange(onRangeChange)
+
+    // 自适应宽高（容器由父级 grid 拉伸，高度与右侧盘口卡片对齐）
     const ro = new ResizeObserver(() => {
       if (containerRef.current) {
-        chart.applyOptions({ width: containerRef.current.clientWidth })
+        chart.applyOptions({
+          width: containerRef.current.clientWidth,
+          height: containerRef.current.clientHeight || 420,
+        })
+        // 宽度变了要重算间距，否则撑不满/溢出
+        syncViewport(countRef.current)
       }
     })
     ro.observe(containerRef.current)
 
     return () => {
+      chart.timeScale().unsubscribeVisibleLogicalRangeChange(onRangeChange)
       ro.disconnect()
       chart.remove()
       chartRef.current = null
       seriesRef.current = null
       hasDataRef.current = false
+      countRef.current = 0
+      lastTimeRef.current = null
     }
   }, [])
 
@@ -152,6 +232,8 @@ export default function KLineChart({
     if (!seriesRef.current) return
     seriesRef.current.setData([])
     hasDataRef.current = false
+    countRef.current = 0
+    lastTimeRef.current = null
   }, [symbol])
 
   /**
@@ -164,9 +246,12 @@ export default function KLineChart({
    */
   useEffect(() => {
     if (!seriesRef.current || history.length === 0) return
-    seriesRef.current.setData(history.map(toCandle))
+    const candles = history.map(toCandle)
+    seriesRef.current.setData(candles)
     hasDataRef.current = true
-    chartRef.current?.timeScale().fitContent()
+    countRef.current = candles.length
+    lastTimeRef.current = candles[candles.length - 1].time
+    syncViewport(candles.length)
   }, [history])
 
   /**
@@ -186,15 +271,22 @@ export default function KLineChart({
         // 空图首根：用 setData 建立时间轴，否则蜡烛落在不可见区间
         seriesRef.current.setData([candle])
         hasDataRef.current = true
-        chartRef.current?.timeScale().fitContent()
+        countRef.current = 1
+        lastTimeRef.current = candle.time
+        syncViewport(1)
       } else {
         seriesRef.current.update(candle)
-        chartRef.current?.timeScale().scrollToRealTime()
+        // 跨分钟才新增一根，此时重算视口；同一分钟内只是覆盖最后一根，不动视口
+        if (lastTimeRef.current !== candle.time) {
+          lastTimeRef.current = candle.time
+          countRef.current += 1
+          syncViewport(countRef.current)
+        }
       }
     } catch {
       // time 不能回退，忽略异常
     }
   }, [kline])
 
-  return <div ref={containerRef} className="w-full" />
+  return <div ref={containerRef} className="w-full h-full min-h-[420px]" />
 }

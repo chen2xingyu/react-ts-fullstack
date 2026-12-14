@@ -75,7 +75,7 @@ export default function DepthBook({
   )
 
   return (
-    <div className="card h-[420px] flex flex-col">
+    <div className="card h-full min-h-[420px] flex flex-col">
       <div className="flex items-center justify-between px-2 py-2 border-b border-gray-100">
         <span className="text-sm font-semibold">五档盘口</span>
         {lastPrice !== undefined && (
@@ -83,6 +83,12 @@ export default function DepthBook({
             {fmt(lastPrice)}
           </span>
         )}
+      </div>
+      {/* 列头：明确「价格 / 数量」语义，否则右侧数字没有单位提示 */}
+      <div className="flex items-center px-2 py-1 text-xs text-gray-400 border-b border-gray-100">
+        <span className="w-10">档位</span>
+        <span className="flex-1">价格</span>
+        <span className="flex-1 text-right">数量(股)</span>
       </div>
       <div className="flex-1 overflow-auto">
         {asks.length === 0 && bids.length === 0 ? (
@@ -110,7 +116,14 @@ export default function DepthBook({
                 color="text-green-600"
               />
             ))}
-            <div className="my-1 border-t border-dashed border-gray-200" />
+            {/* 卖一与买一之间的分界：实线 + 中间最新价（交易软件标准形态） */}
+            <div className="my-1 flex items-center gap-2 px-2">
+              <div className="flex-1 border-t border-gray-300" />
+              {lastPrice !== undefined && (
+                <span className="text-xs text-gray-500 font-mono">{fmt(lastPrice)}</span>
+              )}
+              <div className="flex-1 border-t border-gray-300" />
+            </div>
             {bids.map((lv, i) => (
               <Row
                 key={`b${i}`}

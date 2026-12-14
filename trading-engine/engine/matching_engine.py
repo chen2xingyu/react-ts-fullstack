@@ -61,7 +61,8 @@ class MatchingEngine:
         引擎是订单簿的唯一权威：unfilled_qty 取自簿中剩余量（撮合中递减过的
         order.quantity），而非后端 DB 的 filled_quantity（可能因成交回报在途而滞后）。
         - 找到并撤销（unfilled>0）：写 stream:orders:status，Node 释放冻结 + 置 CANCELED
-        - 未在簿中（unfilled=0，已成交/已撤）：不产出事件，委托单状态由成交回报推导
+        - 未在簿中（unfilled=0）：仍写一条 unfilled_qty=0 的终态事件，
+          由 Node 按 DB 剩余量兜底释放，避免「撤单点了没反应、资金永久冻结」。
         """
         book = self._book(symbol)
         unfilled = book.cancel(order_id)
@@ -75,7 +76,17 @@ class MatchingEngine:
             )
             print(f'[matcher] 撤单 #{order_id} {symbol} 释放剩余 {unfilled}')
         else:
-            print(f'[matcher] 撤单 #{order_id} {symbol} 未在簿中（已成交/已撤），跳过')
+            # 订单不在簿中（引擎重启后快照缺失 / 历史遗留单）：仍然要回一个终态事件。
+            # 否则 Node 侧永远等不到确认，委单卡在「待成交」，冻结资金也无法释放。
+            # unfilled_qty=0 表示「簿里没有可撤量」，具体释放量由 Node 按 DB 剩余量兜底。
+            await self.producer.publish_order_status(
+                order_id=order_id,
+                user_id=user_id,
+                status=3,  # CANCELED
+                unfilled_qty=0,
+                reason='not_in_book',
+            )
+            print(f'[matcher] 撤单 #{order_id} {symbol} 未在簿中，回兜底终态事件')
         return unfilled
 
     def rebuild_from_active(self, orders_data):

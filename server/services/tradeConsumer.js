@@ -259,9 +259,15 @@ async function settleOrderStatus(fields) {
       return
     }
 
+    // 释放量：优先用引擎回传的簿内剩余量（撮合引擎是订单簿权威）。
+    // 当引擎回传 unfilled_qty=0（订单不在簿中：引擎重启后快照缺失 / 历史遗留单），
+    // 退化为按 DB 剩余量（委托量 - 已成交量）兜底，否则这笔冻结会永久泄漏。
+    const dbRemaining = Math.max(0, Number(order.quantity) - Number(order.filled_quantity))
+    const releaseQty = unfilledQty > 0 ? unfilledQty : dbRemaining
+
     if (Number(order.side) === 1) {
       // 买单：按比例返还冻结资金
-      const release = Number((Number(order.frozen_cash) * (unfilledQty / Number(order.quantity))).toFixed(4))
+      const release = Number((Number(order.frozen_cash) * (releaseQty / Number(order.quantity))).toFixed(4))
       await conn.query(
         `UPDATE accounts SET cash_frozen = cash_frozen - ?, cash_available = cash_available + ? WHERE user_id = ?`,
         [release, release, userId]
@@ -271,7 +277,7 @@ async function settleOrderStatus(fields) {
       await conn.query(
         `UPDATE positions SET frozen_quantity = frozen_quantity - ?, available_quantity = available_quantity + ?
          WHERE user_id = ? AND symbol = ?`,
-        [unfilledQty, unfilledQty, userId, order.symbol]
+        [releaseQty, releaseQty, userId, order.symbol]
       )
     }
 
@@ -285,7 +291,7 @@ async function settleOrderStatus(fields) {
     // 阶段 6 容灾：撤单/拒绝已离开订单簿，移除活跃快照
     await activeSnapshot.removeActive(orderId)
 
-    console.log(`[status] 订单 #${orderId} ${reason} 释放 ${unfilledQty} 股/资金`)
+    console.log(`[status] 订单 #${orderId} ${reason} 释放 ${releaseQty} 股/资金`)
     hub.sendToUser(userId, { type: 'order_status', data: { order_id: orderId, status, reason } })
   } catch (err) {
     await conn.rollback()

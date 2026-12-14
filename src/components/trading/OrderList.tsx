@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { cancelOrder, getOrders } from '@/api/trading'
 import {
@@ -48,6 +48,9 @@ export default function OrderList() {
   const qc = useQueryClient()
   const [pendingId, setPendingId] = useState<number | null>(null)
   const [errMsg, setErrMsg] = useState<string | null>(null)
+  // 撤单是异步链路（投递 Stream → 撮合引擎 → 回写状态），成功返回只代表「已受理」，
+  // 状态要等引擎确认后才会变。必须给一条明确的受理提示，否则用户会以为点了没反应。
+  const [okMsg, setOkMsg] = useState<string | null>(null)
 
   // 🎯 面试考点：轮询（refetchInterval）vs WebSocket 推送
   // refetchInterval: 3000 表示每 3 秒重新拉一次订单列表，让撮合后的状态变化可见。
@@ -69,14 +72,16 @@ export default function OrderList() {
   //   防止同一单重复点撤；onSettled 里 setPendingId(null) 无论成败都解除禁用。
   const cancelMut = useMutation({
     mutationFn: (orderId: number) => cancelOrder(orderId),
-    onSuccess: () => {
+    onSuccess: (_data, orderId) => {
       setErrMsg(null)
+      setOkMsg(`委托 #${orderId} 撤单已受理，等待撮合引擎确认（约 1-3 秒）`)
       // 撤单请求已投递：失效委托/资金/持仓，下一轮轮询即可见状态变化
       qc.invalidateQueries({ queryKey: ['trading', 'orders'] })
       qc.invalidateQueries({ queryKey: ['trading', 'account'] })
       qc.invalidateQueries({ queryKey: ['trading', 'positions'] })
     },
     onError: (e: Error) => {
+      setOkMsg(null)
       setErrMsg(e.message || '撤单失败')
     },
     onSettled: () => setPendingId(null),
@@ -84,9 +89,17 @@ export default function OrderList() {
 
   const handleCancel = (orderId: number) => {
     setErrMsg(null)
+    setOkMsg(null)
     setPendingId(orderId)
     cancelMut.mutate(orderId)
   }
+
+  // 受理提示 5 秒后自动消失，避免一直挂在列表上方
+  useEffect(() => {
+    if (!okMsg) return
+    const timer = setTimeout(() => setOkMsg(null), 5000)
+    return () => clearTimeout(timer)
+  }, [okMsg])
 
   return (
     <div className="card overflow-x-auto">
@@ -97,6 +110,11 @@ export default function OrderList() {
       {errMsg && (
         <div className="mb-2 text-xs px-2 py-1.5 rounded bg-red-50 text-red-600">
           {errMsg}
+        </div>
+      )}
+      {okMsg && (
+        <div className="mb-2 text-xs px-2 py-1.5 rounded bg-blue-50 text-blue-600">
+          {okMsg}
         </div>
       )}
       <table className="w-full text-sm whitespace-nowrap">
